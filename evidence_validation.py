@@ -140,29 +140,8 @@ def validate_claim(claim,citations,evidence):
 
     return prompt,verdict
 
-def validate_batch_claim(result,claims,batch_size=5):
-    #outside loop , at the start since this will store the verdict for ach batch then join them
-    final_verdict = []
-    step=batch_size
-    claims=claims["claims"]
-    for i in range(0,len(claims),step):
-        batch_claim_window=claims[i:i+step]
-        #inside the outer loop , at the start so that batch is reset for each run otherwise batch data gets updated for all claims
-        batch_data=[]
-        for claim_data in batch_claim_window:
-            claim=claim_data.get("claim")
-            citations=claim_data.get("citations",[])
-            chunks,invalid_citation=get_cited_chunks(citations,result)
-            evidence=prepare_evidence(chunks)
-            batch_data.append(
-                {
-                    "claim": claim,
-                    "citations": citations,
-                    "evidence": evidence
-                }
-            )
-        #prompt construction for batch claim validate, outer loop since we collect the batch created in inner loop and provide in prompt    
-        prompt=f"""
+def _build_batch_validation_prompt(batch_data):
+    return f"""
             INSTRUCTIONS:
 
             1. You are an evidence validation system.
@@ -209,7 +188,11 @@ def validate_batch_claim(result,claims,batch_size=5):
             16. Return exactly one verdict for every input claim.
             17. Do not skip or duplicate any claim.
             18. Preserve the original claim text in the response.
-            19. Preserve the exact input order of claims in the verdicts array.
+            19. Preserve the input order when possible, but use each verdict's
+                index as the authoritative claim identifier.
+            20. Include the input claim's exact integer "index" in its verdict.
+                Use that index to identify each verdict, even if the response
+                order differs from the input order.
 
 
             CLAIMS-CITATIONS-EVIDENCE: {batch_data}
@@ -222,6 +205,7 @@ def validate_batch_claim(result,claims,batch_size=5):
             {{
                 "verdicts": [
                                 {{
+                                    "index": 0,
                                     "status": "SUPPORTED / PARTIALLY_SUPPORTED / UNSUPPORTED",
                                     "explanation": "Explain why the evidence supports,
                                     partially supports, or does not support
@@ -230,6 +214,53 @@ def validate_batch_claim(result,claims,batch_size=5):
                             ]
             }}
         """
+
+def validate_batch_claim(result,claims,batch_size=5):
+    #outside loop , at the start since this will store the verdict for ach batch then join them
+    final_verdict = {}
+    step=batch_size
+    claims=claims["claims"]
+    for i in range(0,len(claims),step):
+        batch_claim_window=claims[i:i+step]
+        #inside the outer loop , at the start so that batch is reset for each run otherwise batch data gets updated for all claims
+        batch_data=[]
+        for index,claim_data in enumerate(batch_claim_window):
+            claim_index = i + index
+            claim=claim_data.get("claim")
+            citations=claim_data.get("citations",[])
+            if not citations:
+                final_verdict[claim_index] = {
+                    "claim": claim,
+                    "citations": [],
+                    "status": "UNCITED",
+                    "explanation": "No citations were provided for this claim."
+                }
+                continue
+            chunks,invalid_citation=get_cited_chunks(citations,result)
+            if not chunks:
+                final_verdict[claim_index] = {
+                    "claim": claim,
+                    "citations": citations,
+                    "status": "INVALID_CITATION",
+                    "explanation": "No valid cited evidence is available to evaluate this claim."
+                }
+                continue
+            evidence=prepare_evidence(chunks)
+            valid_citations = [citation for citation, chunk in chunks]
+            batch_data.append(
+                {
+                    "index": claim_index,
+                    "claim": claim,
+                    "citations": citations,  # Original citations
+                    "valid_citations": valid_citations,
+                    "evidence": evidence
+                }
+            )
+
+        if not batch_data:
+            print("This batch contains all unicted or invalid citations, hence skipping API call")
+            continue
+        prompt = _build_batch_validation_prompt(batch_data)
         #pass the batch request to the Groq LLM 
         max_retries=5
         #how many claims are passed before the Groq LLM call
@@ -256,15 +287,178 @@ def validate_batch_claim(result,claims,batch_size=5):
         #to check if the verdicts size is equal to batch number of claims in batch 
         if len(verdicts) != len(batch_data):
             raise ValueError("Mismatch between claims and returned verdicts")
-        #creating our final verdict output from LLM response of status and explanation by adding the claim and citation
-        for verdict_text,claim_data in zip(verdicts,batch_data):
-            final_verdict.append({
+        batch_data_by_index = {
+            claim_data["index"]: claim_data for claim_data in batch_data
+        }
+        verdicts_by_index = {}
+        for verdict_text in verdicts:
+            claim_index = verdict_text.get("index")
+            if type(claim_index) is not int or claim_index not in batch_data_by_index:
+                raise ValueError(f"Unexpected or missing claim index in batch verdict: {claim_index!r}")
+            if claim_index in verdicts_by_index:
+                raise ValueError(f"Duplicate claim index in batch verdicts: {claim_index}")
+            verdicts_by_index[claim_index] = verdict_text
+
+        missing_indexes = batch_data_by_index.keys() - verdicts_by_index.keys()
+        if missing_indexes:
+            raise ValueError(f"Missing batch verdicts for claim indexes: {sorted(missing_indexes)}")
+
+        for claim_index,verdict_text in verdicts_by_index.items():
+            claim_data = batch_data_by_index[claim_index]
+            final_verdict[claim_index] = {
                 "claim": claim_data["claim"],
                 "citations": claim_data["citations"],
                 "status": verdict_text["status"],
                 "explanation": verdict_text["explanation"]
-            })
-    return final_verdict
+            }
+    return [final_verdict[index] for index in range(len(claims))]
+
+
+def validate_batch_evidence_records(cited_evidence_records, batch_size=5):
+    """Prepare local verdicts and index-tagged batches from saved evidence."""
+    if batch_size <= 0:
+        raise ValueError("batch_size must be greater than zero")
+
+    final_verdict = {}
+    batches = []
+    batch_data = []
+
+    for claim_index, record in enumerate(cited_evidence_records):
+        claim = record.get("claim")
+        citations = record.get("citations", [])
+        if not citations:
+            final_verdict[claim_index] = {
+                "claim": claim,
+                "citations": [],
+                "status": "UNCITED",
+                "explanation": "No citations were provided for this claim."
+            }
+            continue
+
+        cited_chunks = [
+            (item["citation"], item["content"])
+            for item in record.get("valid_cited_chunks", [])
+        ]
+        if not cited_chunks:
+            final_verdict[claim_index] = {
+                "claim": claim,
+                "citations": citations,
+                "status": "INVALID_CITATION",
+                "explanation": "No valid cited evidence is available to evaluate this claim."
+            }
+            continue
+
+        evidence = prepare_evidence(cited_chunks)
+        valid_citations = [citation for citation, content in cited_chunks]
+        batch_data.append({
+            "index": claim_index,
+            "claim": claim,
+            "citations": citations,
+            "valid_citations": valid_citations,
+            "evidence": evidence
+        })
+
+        if len(batch_data) == batch_size:
+            batches.append(batch_data)
+            batch_data = []
+
+    if batch_data:
+        batches.append(batch_data)
+
+    return final_verdict, batches
+
+
+def validate_batch_evidence_records_with_llm(
+    cited_evidence_records,
+    batch_size=5,
+    prompts_dir=None
+):
+    """Validate saved evidence in batches and return verdicts in claim order."""
+    final_verdict, batches = validate_batch_evidence_records(
+        cited_evidence_records,
+        batch_size
+    )
+
+    for batch_number, batch_data in enumerate(batches, start=1):
+        prompt = _build_batch_validation_prompt(batch_data)
+        if prompts_dir is not None:
+            prompt_file = prompts_dir / f"batch_{batch_number:03d}.txt"
+            with open(prompt_file, "w", encoding="utf-8") as file:
+                file.write(prompt)
+
+        print(f"Sending batch with {len(batch_data)} claims")
+
+        for attempt in range(5):
+            try:
+                response = client.chat.completions.create(
+                    model=VALIDATION_MODEL_NAME,
+                    messages=[{"role": "user", "content": prompt}],
+                    response_format={"type": "json_object"}
+                )
+                break
+            except groq.RateLimitError:
+                time.sleep(attempt ** 2)
+        else:
+            raise RuntimeError(
+                "Batch validation failed after repeated Groq rate-limit errors."
+            )
+
+        response_data = json.loads(response.choices[0].message.content)
+        if not isinstance(response_data, dict):
+            raise ValueError("Batch API response must be a JSON object.")
+
+        verdicts = response_data.get("verdicts")
+        if not isinstance(verdicts, list) or len(verdicts) != len(batch_data):
+            raise ValueError("Mismatch between claims and returned verdicts.")
+
+        batch_data_by_index = {
+            claim_data["index"]: claim_data for claim_data in batch_data
+        }
+        verdicts_by_index = {}
+        for verdict in verdicts:
+            if not isinstance(verdict, dict):
+                raise ValueError("Each batch verdict must be a JSON object.")
+
+            claim_index = verdict.get("index")
+            if type(claim_index) is not int or claim_index not in batch_data_by_index:
+                raise ValueError(
+                    f"Unexpected or missing claim index in batch verdict: {claim_index!r}"
+                )
+            if claim_index in verdicts_by_index:
+                raise ValueError(f"Duplicate claim index in batch verdicts: {claim_index}")
+            if not isinstance(verdict.get("status"), str) or not isinstance(
+                verdict.get("explanation"), str
+            ):
+                raise ValueError(
+                    f"Batch verdict for claim index {claim_index} is missing "
+                    "a string status or explanation."
+                )
+
+            verdicts_by_index[claim_index] = verdict
+
+        missing_indexes = batch_data_by_index.keys() - verdicts_by_index.keys()
+        if missing_indexes:
+            raise ValueError(
+                f"Missing batch verdicts for claim indexes: {sorted(missing_indexes)}"
+            )
+
+        for claim_index, verdict in verdicts_by_index.items():
+            claim_data = batch_data_by_index[claim_index]
+            final_verdict[claim_index] = {
+                "claim": claim_data["claim"],
+                "citations": claim_data["citations"],
+                "status": verdict["status"],
+                "explanation": verdict["explanation"]
+            }
+
+    missing_claim_indexes = set(range(len(cited_evidence_records))) - final_verdict.keys()
+    if missing_claim_indexes:
+        raise ValueError(
+            f"No verdict was produced for claim indexes: {sorted(missing_claim_indexes)}"
+        )
+
+    return [final_verdict[index] for index in range(len(cited_evidence_records))]
+
 
 #Load saved cited evidence for validator only execution, load the evidence records from an existing run.
 def load_cited_evidence(run_dir):
@@ -313,101 +507,143 @@ if __name__=="__main__":
             "Enter prompt version (e.g. prompt_v2): "
         )
 
-        validation_dir = run_dir / "validation" / prompt_version
-        validation_dir.mkdir(parents=True, exist_ok=True)
+        validation_mode = input(
+           "Choose validation mode (1: Individual, 2: Batch): "
+        )
 
-        run_number = 1
-        
-        while (validation_dir / f"run_{run_number:03d}").exists():
-            run_number += 1
-        
-        run_id = f"run_{run_number:03d}"
-        prompt_run_dir = validation_dir / run_id
-        prompt_run_dir.mkdir()
+        if validation_mode == "1":
+            validation_dir = run_dir / "validation" / prompt_version
+            validation_dir.mkdir(parents=True, exist_ok=True)
 
-        prompts_dir = prompt_run_dir / "Prompts"
-        prompts_dir.mkdir()
+            run_number = 1
 
-        #saving claim number before claim processing loop - now used index since citations empty or cited_chunks empty then we will use wrong claim number for the file as previous claim number will be continued so no filed created then for 2nd claim it will use 1
-        # claim_number = 1
-        # Step 2 — Iterate through the saved claim records
-        for index,record in enumerate(cited_evidence_records,start=1):
-            claim = record.get("claim")
-            citations = record.get("citations", [])
-
-            #Add progress prints
-            print(f"\nValidating claim {index}/{len(cited_evidence_records)}")
-
-            # Step 3 — Handle uncited claims
-            if not citations:
-                final_verdict.append({
-                    "claim": claim,
-                    "citations": [],
-                    "status": "UNCITED",
-                    "explanation": "No citations were provided for this claim."
-                })
-                continue
-
-            # Step 4 — Reconstruct the cited chunks in the same format as [tuple(citation,content)]
-            cited_chunks = [
-                (item["citation"], item["content"])
-                for item in record.get("valid_cited_chunks", [])
-            ]
-
-            if not cited_chunks:
-                final_verdict.append({
-                    "claim": claim,
-                    "citations": citations,
-                    "status": "INVALID_CITATION",
-                    "explanation": "No valid cited evidence is available to evaluate this claim."
-                })
-                continue
-
-            evidence = prepare_evidence(cited_chunks)
-
-            # Step 5 — Call your existing validator
-            # Add progress prints
-            print("Sending claim to Groq validator...")
-            prompt,verdict = validate_claim(claim, citations, evidence)
-            #saving prompt for each claim citation evidence
-                    
-            prompt_file = prompts_dir / f"claim_{index:03d}.txt"
-
-            with open(prompt_file, "w", encoding="utf-8") as file:
-                file.write(prompt)
-
-            # claim_number += 1
-
-            # Add progress prints
-            print("Validation completed.")
-
-            verdict["claim"] = claim
-            verdict["citations"] = citations
-
-            final_verdict.append(verdict)
-
-        # Step 6 — Save the new validation output 
-        with open(prompt_run_dir / "validatoronly_output.json", "w", encoding="utf-8") as file:
-            json.dump(final_verdict, file, indent=4)
-
-        #only last prompt is saved , instead save for each prepared prompt from the validate claim fn returned
-        # with open(prompt_run_dir / f"validatoronly_prompt_{prompt_version}.txt", "w", encoding="utf-8") as file:
-        #     file.write(prompt)
+            while (validation_dir / f"run_{run_number:03d}").exists():
+                run_number += 1
             
-        validationonly_run_metadata={
-            "execution_mode": "validation_only",
-            "source_run_id": run_name,
-            "validation_prompt_version": prompt_version,
-            "model_settings": {
-                "model": VALIDATION_MODEL_NAME
-            },
-            "validation_type": "individual"  #not yet implemented validator only for batch
-        }
-        with open(prompt_run_dir/"validation_metadata.json","w",encoding="utf-8") as file:   
-            json.dump(validationonly_run_metadata,file,indent=4) 
+            run_id = f"run_{run_number:03d}"
+            prompt_run_dir = validation_dir / run_id
+            prompt_run_dir.mkdir()
 
-        print("\nFinal Validation Results:")
-        print(json.dumps(final_verdict, indent=4))
+            prompts_dir = prompt_run_dir / "Prompts"
+            prompts_dir.mkdir()
+
+            #saving claim number before claim processing loop - now used index since citations empty or cited_chunks empty then we will use wrong claim number for the file as previous claim number will be continued so no filed created then for 2nd claim it will use 1
+            # claim_number = 1
+            # Step 2 — Iterate through the saved claim records
+            for index,record in enumerate(cited_evidence_records,start=1):
+                claim = record.get("claim")
+                citations = record.get("citations", [])
+
+                #Add progress prints
+                print(f"\nValidating claim {index}/{len(cited_evidence_records)}")
+
+                # Step 3 — Handle uncited claims
+                if not citations:
+                    final_verdict.append({
+                        "claim": claim,
+                        "citations": [],
+                        "status": "UNCITED",
+                        "explanation": "No citations were provided for this claim."
+                    })
+                    continue
+
+                # Step 4 — Reconstruct the cited chunks in the same format as [tuple(citation,content)]
+                cited_chunks = [
+                    (item["citation"], item["content"])
+                    for item in record.get("valid_cited_chunks", [])
+                ]
+
+                if not cited_chunks:
+                    final_verdict.append({
+                        "claim": claim,
+                        "citations": citations,
+                        "status": "INVALID_CITATION",
+                        "explanation": "No valid cited evidence is available to evaluate this claim."
+                    })
+                    continue
+
+                evidence = prepare_evidence(cited_chunks)
+
+                # Step 5 — Call your existing validator
+                # Add progress prints
+                print("Sending claim to Groq validator...")
+                prompt,verdict = validate_claim(claim, citations, evidence)
+                #saving prompt for each claim citation evidence
+
+                prompt_file = prompts_dir / f"claim_{index:03d}.txt"
+
+                with open(prompt_file, "w", encoding="utf-8") as file:
+                    file.write(prompt)
+
+                # claim_number += 1
+
+                # Add progress prints
+                print("Validation completed.")
+
+                verdict["claim"] = claim
+                verdict["citations"] = citations
+
+                final_verdict.append(verdict)
+
+            # Step 6 — Save the new validation output
+            with open(prompt_run_dir / "validatoronly_output.json", "w", encoding="utf-8") as file:
+                json.dump(final_verdict, file, indent=4)
+
+            #only last prompt is saved , instead save for each prepared prompt from the validate claim fn returned
+            # with open(prompt_run_dir / f"validatoronly_prompt_{prompt_version}.txt", "w", encoding="utf-8") as file:
+            #     file.write(prompt)
+
+            validationonly_run_metadata={
+                "execution_mode": "validation_only",
+                "source_run_id": run_name,
+                "validation_prompt_version": prompt_version,
+                "model_settings": {
+                    "model": VALIDATION_MODEL_NAME
+                },
+                "validation_type": "individual"
+            }
+            with open(prompt_run_dir/"validation_metadata.json","w",encoding="utf-8") as file:
+                json.dump(validationonly_run_metadata,file,indent=4)
+
+            print("\nFinal Validation Results:")
+            print(json.dumps(final_verdict, indent=4))
+        elif validation_mode == "2":
+            validation_dir = run_dir / "validation" / prompt_version
+            validation_dir.mkdir(parents=True, exist_ok=True)
+
+            run_number = 1
+            while (validation_dir / f"run_{run_number:03d}").exists():
+                run_number += 1
+
+            prompt_run_dir = validation_dir / f"run_{run_number:03d}"
+            prompt_run_dir.mkdir()
+            prompts_dir = prompt_run_dir / "Prompts"
+            prompts_dir.mkdir()
+
+            final_verdict = validate_batch_evidence_records_with_llm(
+                cited_evidence_records,
+                prompts_dir=prompts_dir
+            )
+
+            with open(prompt_run_dir / "validatoronly_output.json", "w", encoding="utf-8") as file:
+                json.dump(final_verdict, file, indent=4)
+
+            validationonly_run_metadata = {
+                "execution_mode": "validation_only",
+                "source_run_id": run_name,
+                "validation_prompt_version": prompt_version,
+                "model_settings": {
+                    "model": VALIDATION_MODEL_NAME
+                },
+                "validation_type": "batch"
+            }
+            with open(prompt_run_dir / "validation_metadata.json", "w", encoding="utf-8") as file:
+                json.dump(validationonly_run_metadata, file, indent=4)
+
+            print("\nFinal Validation Results:")
+            print(json.dumps(final_verdict, indent=4))
+        else:
+            raise ValueError("Invalid validation mode selected.")
 
         #it stops execution after loading the existing evidence. This prevents the code from falling through into your existing complete pipeline
         raise SystemExit
