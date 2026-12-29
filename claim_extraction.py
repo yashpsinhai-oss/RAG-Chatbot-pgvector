@@ -88,9 +88,25 @@ def extract_claims(answer):
     #also return the prompt variable as we did in generation.py to get hold of our prompt along with the dynamic text answer
     return prompt,response
 
-def get_claims(answer):
-    prompt,response=extract_claims(answer)
-    claims_data=json.loads(response.choices[0].message.content)
+def get_claims(answer, prompt_file=None):
+    """
+    Turns the generated answer into the claims used by the validator.
+    The complete pipeline also passes a file path so we can check
+    exactly what the model saw when it extracted the claims.
+
+    Implementation:
+    Save the prompt returned by extract_claims() before parsing the
+    response, so we still have the prompt if the JSON is invalid.
+
+    Python concepts/components:
+    - Python: optional arguments and conditional statements
+    - Standard library: pathlib and json
+    - External package: groq for the extraction request
+    """
+    prompt, response = extract_claims(answer)
+    if prompt_file is not None:
+        prompt_file.write_text(prompt, encoding="utf-8", newline="")
+    claims_data = json.loads(response.choices[0].message.content)
     return claims_data
 
 
@@ -142,4 +158,3 @@ if __name__=="__main__":
     with open(run_dir/"extracted_claims.json", "w", encoding="utf-8") as file:
         json.dump(claims_data, file, indent=4)
     print(json.dumps(claims_data,indent=4))
-    
