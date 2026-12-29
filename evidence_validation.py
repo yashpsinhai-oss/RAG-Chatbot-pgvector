@@ -426,12 +426,20 @@ def validate_batch_evidence_records_with_llm(
                 )
             if claim_index in verdicts_by_index:
                 raise ValueError(f"Duplicate claim index in batch verdicts: {claim_index}")
-            if not isinstance(verdict.get("status"), str) or not isinstance(
-                verdict.get("explanation"), str
-            ):
+            status = verdict.get("status")
+            if not isinstance(status, str) or status not in {
+                "SUPPORTED",
+                "PARTIALLY_SUPPORTED",
+                "UNSUPPORTED"
+            }:
+                raise ValueError(
+                    f"Invalid status for batch verdict at claim index {claim_index}: "
+                    f"{status!r}"
+                )
+            if not isinstance(verdict.get("explanation"), str):
                 raise ValueError(
                     f"Batch verdict for claim index {claim_index} is missing "
-                    "a string status or explanation."
+                    "a string explanation."
                 )
 
             verdicts_by_index[claim_index] = verdict
