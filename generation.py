@@ -13,7 +13,7 @@ client=Groq(api_key=os.getenv("GROQ_API_KEY"))
 
 #saving the prompt version and the exact prompt text along with query and attribution
 EXPERIMENT_VERSION = "v1"  #identifies the pipeline configuration
-GENERATION_PROMPT_VERSION = "v1"  #identifies the generation prompt
+GENERATION_PROMPT_VERSION = "v2"  #identifies the generation prompt
 GENERATION_MODEL_NAME="openai/gpt-oss-120b"
 def prepare_attribution(result):
     combine_chunks=[]
@@ -46,8 +46,8 @@ def generate_answer(query,join_text):
     - NEVER use citation formats such as 【1†L1-L2】, (Source 1), or footnotes.
     - Use only reference numbers explicitly provided in the CONTEXT.
     - Cite a reference only when its content directly supports the associated claim.
-    - If a sentence contains multiple claims, ensure that the cited references support each claim. Split the sentence into smaller claims when necessary.
-    - Place citations immediately after EACH factual sentence.
+    - Write one factual claim per sentence. If two claims need different references, give each its own sentence and citations.
+    - Put the citations before the final punctuation, for example: The client stores the token [1, 2].
     - Every factual sentence must have its own citation(s).
     - Do not rely on a citation at the end of a paragraph or a later sentence to support an earlier sentence.
     - If a factual sentence is not directly supported by the CONTEXT, do not present it as an established fact.
@@ -55,10 +55,8 @@ def generate_answer(query,join_text):
     - Every factual statement must have its supporting
     reference number immediately after the statement.
 
-    -This also applies to introductory statements before
-    bullet points or numbered lists.
-
-    -Do not leave factual introductory statements uncited.
+    - Cite factual introductions, each bullet point and each summary sentence separately.
+    - Use headings only as labels. If a heading makes a factual claim, write it as a cited sentence instead.
 
     3. **Grounding and accuracy:**
     - Do not infer details that are not explicitly supported by the retrieved CONTEXT.
