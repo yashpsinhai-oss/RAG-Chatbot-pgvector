@@ -114,6 +114,23 @@ def _extract_from_sources(sources):
     return prompt, response
 
 
+def _comparison_text(text):
+    """
+    Makes the source and claim comparable when Groq changes formatting.
+    We only use this text to check the match before assigning citations.
+
+    Implementation:
+    Ignore Markdown markers and case. Using split() without a separator
+    also handles the narrow spaces we saw before inline code in an answer.
+
+    Python concepts/components:
+    - Python: str.split(), str.join() and str.casefold()
+    - Standard library: re for removing Markdown markers
+    """
+    plain_text = re.sub(r"[*`]", "", text)
+    return " ".join(plain_text.split()).casefold()
+
+
 def associate_citations(sources, extracted_claims):
     """
     Puts the original citations back on each claim before validation.
@@ -126,7 +143,7 @@ def associate_citations(sources, extracted_claims):
 
     Python concepts/components:
     - Python: dictionaries, list indexing and exception handling
-    - Standard library: re for ignoring Markdown when comparing text
+    - String matching after normalizing formatting in both passages
     """
     claims_by_source = {}
     for item in extracted_claims:
@@ -138,9 +155,8 @@ def associate_citations(sources, extracted_claims):
             raise ValueError(f"Missing claim text for source {source_id}")
 
         source = sources[source_id - 1]
-        # The model sometimes drops bold markers or changes the first letter.
-        text = re.sub(r"[*`]", "", source["text"]).casefold()
-        wording = re.sub(r"[*`]", "", claim).strip(" \t.!?;,").casefold()
+        text = _comparison_text(source["text"])
+        wording = _comparison_text(claim).strip(" .!?;,")
         if not wording or wording not in text:
             raise ValueError(f"Claim does not match source {source_id}: {claim!r}")
         claims_by_source.setdefault(source_id, []).append(claim)
