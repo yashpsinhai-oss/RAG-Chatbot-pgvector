@@ -163,16 +163,20 @@ if __name__=="__main__":
     generate_dir.mkdir()
 
     query=input("Ask your question: ")
+    threshold=float(input("Similarity Threshold: "))
+    top_k=int(input("Number of Top_K value to be returned: "))
     #saving the metadata for each run and prompt version, experiement version,query
     run_metadata = {
         "experiment_version": EXPERIMENT_VERSION,
         "run_id": run_id,
         "query": query,
+        "threshold":threshold,
+        "top_k":top_k,
         "generation_prompt_version": GENERATION_PROMPT_VERSION
     }
     with open(run_dir/"run_metadata.json", "w", encoding="utf-8") as file:
         json.dump(run_metadata,file,indent=4)
-    result=search_chunks(query)
+    result=search_chunks(query,threshold,top_k)
     if not result:
         print("More context is needed.")
         sys.exit()
